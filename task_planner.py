@@ -24,7 +24,7 @@ class ToolRegistry:
 
 
 class AgentOrchestrator:
-    """Hafiza + Planlama + Arac Yönlendirme + Son Yanit Sentezi dongusu."""
+    """Hafiza + Planlama + Arac Yonlendirme + Son Yanit Sentezi dongusu."""
 
     def __init__(self, router: LLMRouter, memory: MemoryStore, tools: ToolRegistry) -> None:
         self.router = router
@@ -54,7 +54,8 @@ class AgentOrchestrator:
         system_prompt = (
             "Sen MyAgent asistanisin. Kullanici istegini analiz et ve SADECE gecerli JSON formatinda yanit ver:\n"
             '{"plan": ["adim1"], "tool": "arac_adi_veya_none", "tool_args": {}, "reply": "son_yanit"}\n'
-            "Bir arac kullanman gerekiyorsa `tool` ve `tool_args` alanlarini doldur.\n"
+            "Bir arac kullanman gerekiyorsa `tool` ve `tool_args` alanlarini doldur. "
+            "Yuklu PDF veya dokumanlardan bilgi soruldugunda `search_documents` aracini kullan.\n"
             f"Mevcut Araclar:\n{self.tools.list_descriptions()}\n"
             f"Ilgili Bellek:\n{context_block}"
         )
@@ -76,7 +77,6 @@ class AgentOrchestrator:
         if tool_name and tool_name != "none":
             try:
                 tool_output = self.tools.execute(tool_name, **(parsed.get("tool_args") or {}))
-                # Arac ciktisini LLM'e verip dogal son yanit uret
                 synth_messages = [
                     {
                         "role": "system",
