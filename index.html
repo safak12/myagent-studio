@@ -33,7 +33,7 @@
       overflow-y: auto;
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 14px;
     }
     main {
       display: flex;
@@ -49,7 +49,7 @@
       background: var(--panel);
     }
     h1 { font-size: 16px; margin: 0; }
-    h2 { font-size: 13px; margin: 0 0 8px 0; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    h2 { font-size: 12px; margin: 0 0 8px 0; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
     .card {
       background: var(--panel-2);
       border: 1px solid var(--border);
@@ -78,7 +78,7 @@
     .dropzone {
       border: 1.5px dashed var(--accent);
       border-radius: 10px;
-      padding: 14px;
+      padding: 12px;
       text-align: center;
       font-size: 12px;
       color: var(--muted);
@@ -86,7 +86,7 @@
       transition: background 0.15s;
     }
     .dropzone.dragover { background: rgba(79, 140, 255, 0.12); color: var(--text); }
-    .doc-item {
+    .doc-item, .session-item {
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -97,6 +97,8 @@
       border-radius: 8px;
       font-size: 12px;
     }
+    .session-item { cursor: pointer; }
+    .session-item.active { border-color: var(--accent); background: rgba(79, 140, 255, 0.12); }
     .badge {
       display: inline-block;
       padding: 2px 6px;
@@ -125,19 +127,45 @@
     .msg.user { align-self: flex-end; background: var(--accent); color: #fff; }
     .msg.assistant { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--border); }
     .msg-meta { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
-    form.chat-input {
-      padding: 14px 20px;
+    .chat-footer {
+      padding: 12px 20px;
       border-top: 1px solid var(--border);
       background: var(--panel);
       display: flex;
-      gap: 10px;
+      flex-direction: column;
+      gap: 8px;
     }
-    form.chat-input input { flex: 1; padding: 10px 12px; font-size: 14px; }
+    form.chat-input {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+    form.chat-input input[type="text"] { flex: 1; padding: 10px 12px; font-size: 14px; }
+    #image-preview-bar {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    #image-preview-bar img {
+      height: 44px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
     .status-text { font-size: 12px; color: var(--muted); min-height: 16px; }
   </style>
 </head>
 <body>
   <aside>
+    <div class="card col">
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">Sohbet Oturumlari</h2>
+        <button class="secondary" style="padding:4px 8px;font-size:12px" onclick="newSession()">+ Yeni</button>
+      </div>
+      <div id="session-list" class="col"></div>
+    </div>
+
     <div class="card col">
       <h2>Dokumanlar (RAG)</h2>
       <div id="dropzone" class="dropzone">
@@ -150,6 +178,7 @@
 
     <div class="card col">
       <h2>Model Saglayici</h2>
+      <div id="provider-status" class="status-text"></div>
       <select id="priority-select">
         <option value="groq,gemini,ollama">Groq &rarr; Gemini &rarr; Ollama</option>
         <option value="gemini,groq,ollama">Gemini &rarr; Groq &rarr; Ollama</option>
@@ -172,25 +201,77 @@
 
   <main>
     <header>
-      <h1>MyAgent Studio <span class="badge green">RAG + Multi-LLM</span></h1>
-      <button class="secondary" onclick="resetSession()">Sohbeti Temizle</button>
+      <h1>MyAgent Studio <span class="badge green">RAG + Vision + Multi-Step</span></h1>
+      <div class="row">
+        <span id="active-session-badge" class="badge">default</span>
+        <button class="secondary" onclick="exportMarkdown()">Disa Aktar (.md)</button>
+        <button class="secondary" onclick="resetSession()">Sohbeti Temizle</button>
+      </div>
     </header>
     <div id="chat-box"></div>
-    <form class="chat-input" onsubmit="sendChat(event)">
-      <input id="chat-input" type="text" placeholder="Bir soru sorun veya yuklediginiz dokumanlardan bilgi isteyin..." autocomplete="off" />
-      <button type="submit">Gonder</button>
-    </form>
+    <div class="chat-footer">
+      <div id="image-preview-bar">
+        <img id="image-preview-thumb" alt="Onizleme" />
+        <span id="image-preview-name"></span>
+        <button type="button" class="danger" onclick="clearPendingImage()">Kaldir</button>
+      </div>
+      <form class="chat-input" onsubmit="sendChat(event)">
+        <input id="img-input" type="file" accept="image/*" style="display:none" />
+        <button type="button" class="secondary" onclick="document.getElementById('img-input').click()" title="Gorsel veya ekran goruntusu ekle">+ Gorsel</button>
+        <input id="chat-input" type="text" placeholder="Soru sorun, dokuman sorgulayin veya Ctrl+V ile ekran goruntusu yapistirin..." autocomplete="off" />
+        <button type="submit">Gonder</button>
+      </form>
+    </div>
   </main>
 
   <script>
-    const SESSION_ID = "default";
+    let SESSION_ID = localStorage.getItem("myagent_session_id") || "default";
+    let pendingImageDataUrl = null;
 
     async function loadState() {
+      document.getElementById("active-session-badge").textContent = SESSION_ID;
       const res = await fetch(`/api/state?session_id=${encodeURIComponent(SESSION_ID)}`);
       const data = await res.json();
+      renderSessions(data.sessions || []);
       renderDocuments(data.documents || []);
       renderChat(data.chat_history || []);
+      const configured = (data.providers || []).filter(p => p.configured && p.id !== "ollama").map(p => p.id.toUpperCase());
+      document.getElementById("provider-status").textContent = configured.length
+        ? `Hazir API: ${configured.join(", ")}`
+        : "API anahtari girilmedi (yalnizca Ollama aktif)";
       document.getElementById("mem-count").textContent = `Kayitli bellek: ${(data.memories || []).length} kayit`;
+    }
+
+    function renderSessions(sessions) {
+      const list = document.getElementById("session-list");
+      const items = sessions.some(s => s.session_id === SESSION_ID)
+        ? sessions
+        : [{ session_id: SESSION_ID, preview: "Yeni oturum", message_count: 0 }, ...sessions];
+      list.innerHTML = items.map(s => `
+        <div class="session-item ${s.session_id === SESSION_ID ? 'active' : ''}" onclick="switchSession('${escapeHtml(s.session_id)}')">
+          <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            <strong>${escapeHtml(s.session_id)}</strong>
+            <div class="status-text" style="min-height:0">${escapeHtml(s.preview || "")}</div>
+          </div>
+          <span class="badge">${s.message_count || 0}</span>
+        </div>
+      `).join("");
+    }
+
+    function switchSession(sid) {
+      SESSION_ID = sid;
+      localStorage.setItem("myagent_session_id", sid);
+      loadState();
+    }
+
+    function newSession() {
+      const name = prompt("Yeni oturum adi:", `sohbet-${new Date().toISOString().slice(11,16).replace(":","")}`);
+      if (!name || !name.trim()) return;
+      switchSession(name.trim());
+    }
+
+    function exportMarkdown() {
+      window.location.href = `/api/export?session_id=${encodeURIComponent(SESSION_ID)}`;
     }
 
     function renderDocuments(docs) {
@@ -227,24 +308,47 @@
       box.scrollTop = box.scrollHeight;
     }
 
+    function setPendingImage(file) {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        pendingImageDataUrl = reader.result;
+        document.getElementById("image-preview-thumb").src = pendingImageDataUrl;
+        document.getElementById("image-preview-name").textContent = file.name || "Yapistirilan gorsel";
+        document.getElementById("image-preview-bar").style.display = "flex";
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function clearPendingImage() {
+      pendingImageDataUrl = null;
+      document.getElementById("img-input").value = "";
+      document.getElementById("image-preview-bar").style.display = "none";
+    }
+
     async function sendChat(e) {
       e.preventDefault();
       const input = document.getElementById("chat-input");
       const q = input.value.trim();
-      if (!q) return;
+      if (!q && !pendingImageDataUrl) return;
+      const imgPayload = pendingImageDataUrl;
       input.value = "";
-      appendMessage("user", q);
+      clearPendingImage();
+      appendMessage("user", imgPayload ? `[Gorsel] ${q || "Bu gorseli analiz et."}` : q);
+
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: q, session_id: SESSION_ID })
+        body: JSON.stringify({ query: q, session_id: SESSION_ID, image_base64: imgPayload })
       });
       const data = await res.json();
       if (data.error) {
         appendMessage("assistant", `Hata: ${data.error}`);
       } else {
-        const meta = `${data.provider}/${data.model}` + (data.tool_used && data.tool_used !== "none" ? ` · arac: ${data.tool_used}` : "");
-        appendMessage("assistant", data.reply, meta);
+        const tools = (data.tool_trace || []).map(t => t.tool);
+        const toolInfo = tools.length ? ` · araclar: ${tools.join(" -> ")}` : "";
+        appendMessage("assistant", data.reply, `${data.provider}/${data.model}${toolInfo}`);
+        loadState();
       }
     }
 
@@ -286,7 +390,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       });
-      alert("Ayarlar guncellendi.");
+      loadState();
     }
 
     async function addMemory() {
@@ -325,6 +429,19 @@
       e.preventDefault();
       dz.classList.remove("dragover");
       if (e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]);
+    });
+
+    document.getElementById("img-input").addEventListener("change", e => {
+      if (e.target.files[0]) setPendingImage(e.target.files[0]);
+    });
+    document.getElementById("chat-input").addEventListener("paste", e => {
+      const items = (e.clipboardData || {}).items || [];
+      for (const item of items) {
+        if (item.type && item.type.startsWith("image/")) {
+          setPendingImage(item.getAsFile());
+          break;
+        }
+      }
     });
 
     loadState();

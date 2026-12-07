@@ -121,6 +121,36 @@ class MemoryStore:
         scored.sort(key=lambda item: item[0], reverse=True)
         return scored[:top_k]
 
+    def list_sessions(self) -> List[Dict]:
+        """Kayitli sohbet oturumlarini son mesaj ozetiyle listeler."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT session_id,
+                       COUNT(*) AS message_count,
+                       MAX(created_at) AS last_active,
+                       (
+                           SELECT content FROM memories m2
+                           WHERE m2.session_id = m1.session_id AND m2.role = 'user'
+                           ORDER BY m2.id DESC LIMIT 1
+                       ) AS last_user_message
+                FROM memories m1
+                WHERE role IN ('user', 'assistant')
+                GROUP BY session_id
+                ORDER BY MAX(id) DESC
+                LIMIT 30
+                """
+            ).fetchall()
+        return [
+            {
+                "session_id": r["session_id"],
+                "message_count": r["message_count"],
+                "last_active": r["last_active"],
+                "preview": (r["last_user_message"] or r["session_id"])[:50],
+            }
+            for r in rows
+        ]
+
     def clear_session(self, session_id: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM memories WHERE session_id = ?", (session_id,))

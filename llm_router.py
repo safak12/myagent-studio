@@ -48,24 +48,52 @@ class LLMRouter:
         text = res["choices"][0]["message"]["content"]
         return LLMResponse(provider="groq", model=model, content=text)
 
-    def call_gemini(self, messages: List[Dict[str, str]], model: str = "gemini-2.5-flash") -> LLMResponse:
+    def call_gemini(
+        self,
+        messages: List[Dict[str, str]],
+        model: str = "gemini-2.5-flash",
+        images: Optional[List[Dict[str, str]]] = None,
+    ) -> LLMResponse:
         if not self.gemini_api_key:
             raise RuntimeError("GEMINI_API_KEY tanimli degil")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.gemini_api_key}"
-        contents = [
-            {
-                "role": "model" if m["role"] == "assistant" else "user",
-                "parts": [{"text": m["content"]}],
-            }
-            for m in messages
-        ]
+        contents = []
+        last_user_idx = max((i for i, m in enumerate(messages) if m["role"] != "assistant"), default=-1)
+        for idx, m in enumerate(messages):
+            parts: List[Dict] = [{"text": m["content"]}]
+            if images and idx == last_user_idx:
+                for img in images:
+                    parts.append({
+                        "inline_data": {
+                            "mime_type": img.get("mime_type", "image/png"),
+                            "data": img["data"],
+                        }
+                    })
+            contents.append(
+                {
+                    "role": "model" if m["role"] == "assistant" else "user",
+                    "parts": parts,
+                }
+            )
         res = self._post(url, {"Content-Type": "application/json"}, {"contents": contents})
         text = res["candidates"][0]["content"]["parts"][0]["text"]
         return LLMResponse(provider="gemini", model=model, content=text)
 
-    def call_ollama(self, messages: List[Dict[str, str]], model: str = "llama3.1") -> LLMResponse:
+    def call_ollama(
+        self,
+        messages: List[Dict[str, str]],
+        model: str = "llama3.1",
+        images: Optional[List[Dict[str, str]]] = None,
+    ) -> LLMResponse:
         url = f"{self.ollama_base_url}/api/chat"
-        res = self._post(url, {"Content-Type": "application/json"}, {"model": model, "messages": messages, "stream": False})
+        ollama_msgs: List[Dict] = []
+        last_user_idx = max((i for i, m in enumerate(messages) if m["role"] != "assistant"), default=-1)
+        for idx, m in enumerate(messages):
+            entry: Dict = {"role": m["role"], "content": m["content"]}
+            if images and idx == last_user_idx:
+                entry["images"] = [img["data"] for img in images]
+            ollama_msgs.append(entry)
+        res = self._post(url, {"Content-Type": "application/json"}, {"model": model, "messages": ollama_msgs, "stream": False})
         text = res["message"]["content"]
         return LLMResponse(provider="ollama", model=model, content=text)
 
@@ -73,20 +101,24 @@ class LLMRouter:
         self,
         messages: List[Dict[str, str]],
         priority: Optional[List[str]] = None,
+        images: Optional[List[Dict[str, str]]] = None,
     ) -> LLMResponse:
-        order = priority or ["groq", "gemini", "ollama"]
+        order = list(priority or ["groq", "gemini", "ollama"])
+        # Gorsel eklendiyse multimodal destekli Gemini'yi oncele
+        if images and "gemini" in order:
+            order = ["gemini"] + [p for p in order if p != "gemini"]
+
         errors: List[str] = []
-        dispatch = {
-            "groq": self.call_groq,
-            "gemini": self.call_gemini,
-            "ollama": self.call_ollama,
-        }
         for provider in order:
-            fn = dispatch.get(provider)
-            if not fn:
-                continue
             try:
-                return fn(messages)
+                if provider == "groq":
+                    if images:
+                        continue
+                    return self.call_groq(messages)
+                if provider == "gemini":
+                    return self.call_gemini(messages, images=images)
+                if provider == "ollama":
+                    return self.call_ollama(messages, images=images)
             except Exception as exc:
                 errors.append(f"{provider}: {exc}")
         raise RuntimeError("Tum LLM saglayicilari basarisiz oldu -> " + " | ".join(errors))

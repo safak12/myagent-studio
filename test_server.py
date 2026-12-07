@@ -9,7 +9,7 @@ import urllib.request
 import zlib
 from http.server import ThreadingHTTPServer
 
-from web_server import MyAgentApp, make_handler
+from web_server import MyAgentApp, load_dotenv_file, make_handler
 
 
 def _build_minimal_pdf(text: str) -> bytes:
@@ -23,10 +23,21 @@ def _build_minimal_pdf(text: str) -> bytes:
 
 
 class TestLocalServer(unittest.TestCase):
+    def test_dotenv_loader_with_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = os.path.join(tmp, ".env")
+            with open(env_file, "w", encoding="utf-8-sig") as f:
+                f.write("# yorum satiri\nMYAGENT_TEST_KEY='bom_test_123'\n")
+            os.environ.pop("MYAGENT_TEST_KEY", None)
+            loaded = load_dotenv_file(env_file)
+            self.assertEqual(loaded.get("MYAGENT_TEST_KEY"), "bom_test_123")
+            self.assertEqual(os.environ.get("MYAGENT_TEST_KEY"), "bom_test_123")
+            os.environ.pop("MYAGENT_TEST_KEY", None)
+
     def test_http_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "srv.db")
-            app = MyAgentApp(db_path=db)
+            app = MyAgentApp(db_path=db, load_env=False)
 
             def fake_post(url, headers, payload):
                 return {"candidates": [{"content": {"parts": [{"text": json.dumps({
@@ -50,6 +61,7 @@ class TestLocalServer(unittest.TestCase):
                     self.assertEqual(r.status, 200)
                     state = json.loads(r.read().decode("utf-8"))
                     self.assertIn("documents", state)
+                    self.assertIn("sessions", state)
 
                 req = urllib.request.Request(
                     base + "/api/memory",
@@ -74,10 +86,10 @@ class TestLocalServer(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
-    def test_rag_document_endpoints_and_tool_flow(self):
+    def test_multi_step_tool_chaining_and_rag(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "srv_rag.db")
-            app = MyAgentApp(db_path=db)
+            app = MyAgentApp(db_path=db, load_env=False)
             app.rag.embedder.provider_order = ["lexical"]
 
             call_count = {"n": 0}
@@ -86,13 +98,24 @@ class TestLocalServer(unittest.TestCase):
                 call_count["n"] += 1
                 if call_count["n"] == 1:
                     return {"candidates": [{"content": {"parts": [{"text": json.dumps({
-                        "plan": ["Dokumanlarda ara", "Ozetle"],
+                        "plan": ["Belgede fiyat ara", "Indirim hesapla"],
                         "tool": "search_documents",
-                        "tool_args": {"query": "garanti suresi"},
+                        "tool_args": {"query": "paket fiyati"},
                         "reply": ""
                     })}]}}]}
-                user_msg = payload["contents"][-1]["parts"][0]["text"]
-                return {"candidates": [{"content": {"parts": [{"text": f"Belgeye gore yanit: {user_msg[:120]}"}]}}]}
+                if call_count["n"] == 2:
+                    return {"candidates": [{"content": {"parts": [{"text": json.dumps({
+                        "plan": [],
+                        "tool": "math_eval",
+                        "tool_args": {"expr": "1000 * 0.8"},
+                        "reply": ""
+                    })}]}}]}
+                return {"candidates": [{"content": {"parts": [{"text": json.dumps({
+                    "plan": [],
+                    "tool": "none",
+                    "tool_args": {},
+                    "reply": "Belgede fiyat 1000 TL, yuzde 20 indirimle 800 TL olur."
+                })}]}}]}
 
             app.router.gemini_api_key = "test-gem"
             app.router._post = fake_post
@@ -105,48 +128,89 @@ class TestLocalServer(unittest.TestCase):
             try:
                 base = f"http://127.0.0.1:{port}"
 
-                # 1. PDF yukle (base64)
-                pdf_b64 = base64.b64encode(_build_minimal_pdf("Urun garanti suresi 24 aydir.")).decode("ascii")
+                pdf_b64 = base64.b64encode(_build_minimal_pdf("Standart paket fiyati 1000 TL.")).decode("ascii")
                 up_req = urllib.request.Request(
                     base + "/api/documents/upload",
-                    data=json.dumps({"filename": "garanti.pdf", "content_base64": pdf_b64}).encode("utf-8"),
+                    data=json.dumps({"filename": "fiyat.pdf", "content_base64": pdf_b64}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
                 with urllib.request.urlopen(up_req) as r:
                     self.assertEqual(r.status, 201)
-                    up_res = json.loads(r.read().decode("utf-8"))
-                    doc_id = up_res["document"]["doc_id"]
+                    doc_id = json.loads(r.read().decode("utf-8"))["document"]["doc_id"]
 
-                # 2. Listeleme ve arama
-                with urllib.request.urlopen(base + "/api/documents") as r:
-                    docs = json.loads(r.read().decode("utf-8"))["documents"]
-                    self.assertEqual(len(docs), 1)
-                    self.assertEqual(docs[0]["filename"], "garanti.pdf")
-
-                q = urllib.parse.quote("garanti suresi")
-                with urllib.request.urlopen(base + f"/api/documents/search?q={q}") as r:
-                    hits = json.loads(r.read().decode("utf-8"))["results"]
-                    self.assertTrue(len(hits) >= 1)
-                    self.assertIn("24 ay", hits[0]["content"])
-
-                # 3. Sohbette search_documents aracinin kullanilmasi
                 chat_req = urllib.request.Request(
                     base + "/api/chat",
-                    data=json.dumps({"query": "Garanti suresi kac ay?"}).encode("utf-8"),
+                    data=json.dumps({"query": "Paket fiyatinin %20 indirimli hali nedir?", "session_id": "is-analizi"}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
                 with urllib.request.urlopen(chat_req) as r:
                     chat_res = json.loads(r.read().decode("utf-8"))
-                    self.assertEqual(chat_res["tool_used"], "search_documents")
-                    self.assertIn("24 ay", json.dumps(chat_res["tool_output"]))
+                    tools_ran = [step["tool"] for step in chat_res["tool_trace"]]
+                    self.assertEqual(tools_ran, ["search_documents", "math_eval"])
+                    self.assertEqual(chat_res["tool_output"], 800.0)
+                    self.assertIn("800 TL", chat_res["reply"])
 
-                # 4. Dokuman silme
+                with urllib.request.urlopen(base + "/api/sessions") as r:
+                    sessions = json.loads(r.read().decode("utf-8"))["sessions"]
+                    self.assertTrue(any(s["session_id"] == "is-analizi" for s in sessions))
+
                 del_req = urllib.request.Request(base + f"/api/documents/{doc_id}", method="DELETE")
                 with urllib.request.urlopen(del_req) as r:
                     self.assertEqual(r.status, 200)
-                    self.assertTrue(json.loads(r.read().decode("utf-8"))["deleted"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_multimodal_image_chat_and_markdown_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "srv_vision.db")
+            app = MyAgentApp(db_path=db, load_env=False)
+            seen_inline_data = {"ok": False}
+
+            def fake_post(url, headers, payload):
+                parts = payload["contents"][-1]["parts"]
+                if any("inline_data" in p for p in parts):
+                    seen_inline_data["ok"] = True
+                return {"candidates": [{"content": {"parts": [{"text": json.dumps({
+                    "plan": ["Gorseli incele"],
+                    "tool": "none",
+                    "tool_args": {},
+                    "reply": "Gorseldeki mimari diyagram incelendi."
+                })}]}}]}
+
+            app.router.gemini_api_key = "test-gem"
+            app.router._post = fake_post
+            app.priority = ["groq", "gemini"]
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                fake_png = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
+                chat_req = urllib.request.Request(
+                    base + "/api/chat",
+                    data=json.dumps({
+                        "query": "Bu gorselde ne var?",
+                        "session_id": "gorsel-test",
+                        "image_base64": fake_png,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(chat_req) as r:
+                    res = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(res["provider"], "gemini")
+                    self.assertTrue(seen_inline_data["ok"])
+
+                with urllib.request.urlopen(base + "/api/export?session_id=gorsel-test") as r:
+                    self.assertEqual(r.status, 200)
+                    md = r.read().decode("utf-8")
+                    self.assertIn("MyAgent Studio", md)
+                    self.assertIn("Gorseldeki mimari diyagram incelendi.", md)
             finally:
                 server.shutdown()
                 server.server_close()

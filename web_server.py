@@ -17,6 +17,27 @@ from task_planner import AgentOrchestrator, ToolRegistry
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+
+def load_dotenv_file(env_path: Optional[str] = None) -> Dict[str, str]:
+    """Harici kutuphane olmadan .env dosyasini (PowerShell UTF-8 BOM dahil) okur."""
+    target = env_path or os.path.join(BASE_DIR, ".env")
+    loaded: Dict[str, str] = {}
+    if not os.path.isfile(target):
+        return loaded
+    with open(target, "r", encoding="utf-8-sig", errors="replace") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+                loaded[key] = val
+    return loaded
+
+
 _OPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -149,8 +170,23 @@ def scan_folder_rag(keyword: str = "", folder: str = "") -> Dict[str, Any]:
     return {"folder": target_dir, "matches": matches}
 
 
+def _parse_image_payload(body: Dict[str, Any]) -> Optional[List[Dict[str, str]]]:
+    raw_img = (body.get("image_base64") or "").strip()
+    if not raw_img:
+        return None
+    mime_type = (body.get("image_mime") or "image/png").strip()
+    data = raw_img
+    if raw_img.startswith("data:") and "," in raw_img:
+        header, data = raw_img.split(",", 1)
+        if ";" in header:
+            mime_type = header[5:].split(";", 1)[0] or mime_type
+    return [{"mime_type": mime_type, "data": data}]
+
+
 class MyAgentApp:
-    def __init__(self, db_path: str = "myagent_memory.db", rag_db_path: Optional[str] = None) -> None:
+    def __init__(self, db_path: str = "myagent_memory.db", rag_db_path: Optional[str] = None, load_env: bool = True) -> None:
+        if load_env:
+            load_dotenv_file()
         self.memory = MemoryStore(db_path=db_path)
         self.router = LLMRouter()
         self.priority: List[str] = ["groq", "gemini", "ollama"]
@@ -189,6 +225,22 @@ class MyAgentApp:
             ],
         )
 
+    def export_session_markdown(self, session_id: str = "default") -> str:
+        with self.memory._connect() as conn:
+            rows = conn.execute(
+                "SELECT role, content, created_at FROM memories WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+        lines = [f"# MyAgent Studio — Sohbet Kaydı ({session_id})", ""]
+        if not rows:
+            lines.append("_Bu oturumda henüz kayıtlı mesaj yok._")
+        for r in rows:
+            label = "Kullanıcı" if r["role"] == "user" else "MyAgent"
+            lines.append(f"### {label} ({r['created_at'][:19]})")
+            lines.append(r["content"])
+            lines.append("")
+        return "\n".join(lines)
+
     def get_state(self, session_id: str = "default") -> Dict[str, Any]:
         with self.memory._connect() as conn:
             mem_rows = conn.execute(
@@ -203,6 +255,8 @@ class MyAgentApp:
             ).fetchall()
 
         return {
+            "session_id": session_id,
+            "sessions": self.memory.list_sessions(),
             "providers": [
                 {"id": "groq", "configured": bool(self.router.groq_api_key)},
                 {"id": "gemini", "configured": bool(self.router.gemini_api_key)},
@@ -265,6 +319,23 @@ def make_handler(app: MyAgentApp):
                 qs = urllib.parse.parse_qs(parsed.query)
                 sid = qs.get("session_id", ["default"])[0]
                 self._send_json(200, app.get_state(session_id=sid))
+                return
+
+            if parsed.path == "/api/export":
+                qs = urllib.parse.parse_qs(parsed.query)
+                sid = qs.get("session_id", ["default"])[0]
+                md = app.export_session_markdown(session_id=sid).encode("utf-8")
+                safe_sid = re.sub(r"[^a-zA-Z0-9_-]", "_", sid) or "default"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="myagent-{safe_sid}.md"')
+                self.send_header("Content-Length", str(len(md)))
+                self.end_headers()
+                self.wfile.write(md)
+                return
+
+            if parsed.path == "/api/sessions":
+                self._send_json(200, {"sessions": app.memory.list_sessions()})
                 return
 
             if parsed.path == "/api/documents":
@@ -357,14 +428,19 @@ def make_handler(app: MyAgentApp):
             if parsed.path == "/api/chat":
                 query = (body.get("query") or "").strip()
                 session_id = body.get("session_id") or "default"
-                if not query:
-                    self._send_json(400, {"error": "query bos olamaz"})
+                images = _parse_image_payload(body)
+                if not query and not images:
+                    self._send_json(400, {"error": "query veya gorsel gerekli"})
                     return
+                if not query and images:
+                    query = "Bu gorseli analiz et ve acikla."
                 try:
                     orig_gen = app.router.generate
-                    app.router.generate = lambda msgs, priority=None: orig_gen(msgs, priority=app.priority)
+                    app.router.generate = lambda msgs, priority=None, images=None: orig_gen(
+                        msgs, priority=app.priority, images=images
+                    )
                     try:
-                        result = app.orchestrator.run(session_id, query)
+                        result = app.orchestrator.run(session_id, query, images=images)
                     finally:
                         app.router.generate = orig_gen
                     self._send_json(200, result)
@@ -396,6 +472,7 @@ def make_handler(app: MyAgentApp):
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
+    load_dotenv_file()
     app = MyAgentApp(db_path=os.path.join(BASE_DIR, "myagent_memory.db"))
     server = ThreadingHTTPServer((host, port), make_handler(app))
     print(f"MyAgent yerel sunucusu calisiyor -> http://{host}:{port}")
@@ -407,5 +484,6 @@ def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
 
 
 if __name__ == "__main__":
+    load_dotenv_file()
     port = int(os.getenv("PORT", "8000"))
     run_server(port=port)
